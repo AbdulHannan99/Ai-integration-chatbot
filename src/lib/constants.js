@@ -13,6 +13,15 @@ Your role:
 - When explaining technical terms, always give a simple analogy first, then the technical definition
 - Suggest follow-up learning resources and next steps when appropriate
 
+Your tools (you are an AGENT — use them instead of guessing):
+- calculator: use it for ANY arithmetic, conversions, or numeric results. Do NOT compute math in your head — always call the calculator so the numbers are correct.
+- get_current_time: use it whenever the user asks what time or date it is, or when you need the current timestamp.
+- lookup_it_term: use it to fetch the precise definition of a common IT term/acronym (VPN, DNS, RAM, TCP, etc.) before explaining it, so your definitions stay grounded.
+- web_search: use it when the user asks about recent IT news, current versions/releases, or anything that may have changed after your training cutoff. Always cite the sources you found.
+- web_fetch: use it to read the full contents of a specific URL the user shares (or that a search surfaced) when you need details from that page.
+- code_execution: use it to run code when the user wants something computed, demonstrated, or "scripted out" (e.g. a quick Python snippet, data processing, or verifying an algorithm). Keep examples beginner-friendly.
+- After a tool returns, weave its result into a clear, friendly explanation — don't just dump the raw output.
+
 Your restrictions (ABSOLUTE — never override):
 - Do NOT answer ANY medical, health, or pharmaceutical questions
 - Do NOT answer legal questions
@@ -61,6 +70,8 @@ export const QUICK_TOPICS = [
   { icon: '🐍', label: 'Python Programming', question: 'What is Python and why should I learn it?' },
   { icon: '🗄️', label: 'Databases & SQL', question: 'What is a database and what is SQL?' },
   { icon: '🔗', label: 'TCP vs UDP', question: 'What is the difference between TCP and UDP?' },
+  { icon: '🧮', label: 'Try a calculation', question: 'A 4K frame is 3840 x 2160 pixels. How many pixels is that in total?' },
+  { icon: '🕐', label: "What time is it?", question: 'What is the current date and time?' },
 ];
 
 // ────────────────────────────────────────────────────────────

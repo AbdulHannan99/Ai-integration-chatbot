@@ -5,7 +5,7 @@ import Message from './Message.jsx';
 import TemperatureSlider from './TemperatureSlider.jsx';
 import InputArea from './InputArea.jsx';
 import { isBlocked, getRandomBlockResponse } from '../lib/constants.js';
-import { streamMessage } from '../lib/api.js';
+import { runAgent } from '../lib/api.js';
 import { formatTime } from '../lib/markdown.js';
 
 export default function ChatScreen({ apiKey, onResetKey, onOpenHowItWorks, onOpenCodeDocs }) {
@@ -16,6 +16,8 @@ export default function ChatScreen({ apiKey, onResetKey, onOpenHowItWorks, onOpe
 
   const messagesEndRef = useRef(null);
   const conversationHistoryRef = useRef([]); // sent to API; kept separate from UI state
+  const idRef = useRef(0); // monotonic ids for message bubbles (stable React keys)
+  const uid = () => `m${++idRef.current}`;
 
   // Auto-scroll to bottom on new messages
   useEffect(() => {
@@ -32,7 +34,7 @@ export default function ChatScreen({ apiKey, onResetKey, onOpenHowItWorks, onOpe
 
     // Append user message
     const userMessage = {
-      id: Date.now(),
+      id: uid(),
       role: 'user',
       content: text,
       time: formatTime(),
@@ -42,7 +44,7 @@ export default function ChatScreen({ apiKey, onResetKey, onOpenHowItWorks, onOpe
     // Client-side filter — block off-topic without an API call
     if (isBlocked(text)) {
       const blockedMessage = {
-        id: Date.now() + 1,
+        id: uid(),
         role: 'bot',
         blocked: true,
         content: getRandomBlockResponse(),
@@ -56,68 +58,150 @@ export default function ChatScreen({ apiKey, onResetKey, onOpenHowItWorks, onOpe
     conversationHistoryRef.current.push({ role: 'user', content: text });
 
     // Add a thinking placeholder
-    const thinkingId = Date.now() + 2;
+    const thinkingId = uid();
     setMessages((prev) => [...prev, { id: thinkingId, role: 'bot', thinking: true }]);
     setIsStreaming(true);
 
-    try {
-      let accumulated = '';
-      // Assign the bot message id ONCE, outside any setState updater.
-      // Updater functions must stay pure — React StrictMode invokes them
-      // twice in dev to catch side effects, which would otherwise cause
-      // the message id to be set on a discarded run and lost.
-      const botMessageId = thinkingId + 1;
-      let firstChunkSeen = false;
+    // Per-send mutable state shared across the streaming callbacks.
+    // NOTE: these are mutated ONLY in callback bodies, never inside a
+    // setMessages updater. React StrictMode double-invokes updaters in dev,
+    // so any mutation inside one would run twice (doubled text, stray bubbles).
+    let currentBotId = null; // the bot text bubble currently streaming
+    let accumulated = '';
 
-      await streamMessage({
+    // Idempotent: removing an absent id is a harmless no-op, so this is safe
+    // to run on every updater and on a StrictMode double-invocation.
+    const withoutThinking = (prev) => prev.filter((m) => m.id !== thinkingId);
+
+    try {
+      const finalHistory = await runAgent({
         apiKey,
         messages: conversationHistoryRef.current,
         temperature,
-        onChunk: (_chunk, full) => {
-          accumulated = full;
-          if (!firstChunkSeen) {
-            firstChunkSeen = true;
-            // First chunk arrived — swap the thinking bubble for the real bot bubble.
+
+        onChunk: (chunk) => {
+          if (currentBotId === null) {
+            // Start a fresh streaming bubble for this turn's text.
+            const botId = uid();
+            currentBotId = botId;
+            accumulated = chunk;
+            const content = chunk;
             setMessages((prev) =>
-              prev
-                .filter((m) => m.id !== thinkingId)
-                .concat({
-                  id: botMessageId,
-                  role: 'bot',
-                  content: full,
-                  streaming: true,
-                  time: formatTime(),
-                })
+              withoutThinking(prev).concat({
+                id: botId,
+                role: 'bot',
+                content,
+                streaming: true,
+                time: formatTime(),
+              })
             );
           } else {
-            // Subsequent chunks — just update the bot bubble's content.
+            accumulated += chunk;
+            const botId = currentBotId;
+            const content = accumulated;
             setMessages((prev) =>
-              prev.map((m) =>
-                m.id === botMessageId ? { ...m, content: full } : m
-              )
+              prev.map((m) => (m.id === botId ? { ...m, content } : m))
             );
           }
         },
+
+        onToolUse: ({ id, name, input }) => {
+          const finishedBotId = currentBotId;
+          currentBotId = null;
+          accumulated = '';
+          setMessages((prev) => {
+            let next = withoutThinking(prev);
+            if (finishedBotId !== null) {
+              next = next.map((m) =>
+                m.id === finishedBotId ? { ...m, streaming: false } : m
+              );
+            }
+            return next.concat({
+              id: `tool-${id}`,
+              role: 'bot',
+              toolCall: true,
+              toolName: name,
+              toolInput: input,
+              pending: true,
+              time: formatTime(),
+            });
+          });
+        },
+
+        onToolResult: ({ id, output }) => {
+          setMessages((prev) =>
+            prev.map((m) =>
+              m.id === `tool-${id}` ? { ...m, toolOutput: output, pending: false } : m
+            )
+          );
+        },
+
+        onServerToolUse: ({ id, name, input }) => {
+          const finishedBotId = currentBotId;
+          currentBotId = null;
+          accumulated = '';
+          setMessages((prev) => {
+            let next = withoutThinking(prev);
+            if (finishedBotId !== null) {
+              next = next.map((m) =>
+                m.id === finishedBotId ? { ...m, streaming: false } : m
+              );
+            }
+            return next.concat({
+              id: `server-${id}`,
+              role: 'bot',
+              serverTool: true,
+              toolName: name,
+              toolInput: input,
+              pending: true,
+              time: formatTime(),
+            });
+          });
+        },
+
+        onServerToolResult: ({ toolUseId, blockType, content }) => {
+          setMessages((prev) => {
+            const targetId = `server-${toolUseId}`;
+            const exists = prev.some((m) => m.id === targetId);
+            const patch = { serverResult: { blockType, content }, pending: false };
+            if (exists) {
+              return prev.map((m) => (m.id === targetId ? { ...m, ...patch } : m));
+            }
+            // Fallback: result arrived without a matching "use" bubble.
+            return prev.concat({
+              id: targetId,
+              role: 'bot',
+              serverTool: true,
+              toolName: blockType,
+              time: formatTime(),
+              ...patch,
+            });
+          });
+        },
       });
 
-      // Finalize - remove streaming flag
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.id === botMessageId ? { ...m, streaming: false, content: accumulated } : m
-        )
-      );
-      conversationHistoryRef.current.push({ role: 'assistant', content: accumulated });
+      // Finalize any still-streaming bubble.
+      if (currentBotId !== null) {
+        const botId = currentBotId;
+        setMessages((prev) =>
+          prev.map((m) => (m.id === botId ? { ...m, streaming: false } : m))
+        );
+      } else {
+        // No text ever streamed (edge case) — clear any leftover thinking bubble.
+        setMessages((prev) => withoutThinking(prev));
+      }
+
+      // Persist the full updated history (including tool turns).
+      conversationHistoryRef.current = finalHistory;
     } catch (err) {
       setMessages((prev) =>
-        prev
-          .filter((m) => m.id !== thinkingId)
-          .concat({
-            id: Date.now() + 4,
-            role: 'bot',
-            blocked: true,
-            content: `⚠️ **Connection error:** ${err.message}\n\nPlease check your API key and try again.`,
-            time: formatTime(),
-          })
+        withoutThinking(prev).concat({
+          id: uid(),
+          role: 'bot',
+          blocked: true,
+          content: `⚠️ **Connection error:** ${err.message}\n\nPlease check your API key and try again.`,
+          time: formatTime(),
+        })
       );
     } finally {
       setIsStreaming(false);
